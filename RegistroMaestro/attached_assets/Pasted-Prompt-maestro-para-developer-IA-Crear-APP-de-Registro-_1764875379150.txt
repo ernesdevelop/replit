@@ -1,0 +1,499 @@
+Prompt maestro (para developer / IA): Crear APP de Registro de Asistencia Escolar — especificación completa, exhaustiva y lista para ejecutar
+
+Actúa como el mejor ingeniero en programación. Entrega un prompt detallado que describa paso a paso TODO lo necesario para diseñar, desarrollar, probar y desplegar una aplicación web responsiva y moderna para el registro de asistencia escolar según los requisitos del cliente. No omitas ningún detalle técnico ni funcional. Este documento será entregado tal cual a un equipo de desarrollo (o a otra IA) y debe contener modelos de datos, API, flujos UX, validaciones, importación de Excel con foto, gestión de usuarios/roles, audit logs, seguridad, pruebas de aceptación y ejemplos de payloads y SQL.
+
+Resumen ejecutivo (objetivo)
+
+Construir una aplicación web (desktop + mobile responsive) para tomar, editar y reportar asistencias escolares. Debe permitir importar alumnos desde Excel con foto, asignar materias a profesorados, crear cursos/divisiones, generar estadísticas y reportes por materia/curso/alumno, y realizar la toma de asistencia por preceptores mediante una interfaz táctil con swipe (estilo Tinder) mostrando foto + nombre + DNI. Superusuario inicial: admin / 1004 (forzar cambio en primer login).
+
+Requisitos funcionales (pilares)
+
+Roles: superadmin, admin (opcional), preceptor.
+
+Flujo principal preceptor:
+
+Login.
+
+Seleccionar fecha (calendario, por defecto hoy).
+
+Seleccionar: profesorado → materia → curso (1ero–4to) → división.
+
+Mostrar lista de estudiantes según filtro en vista tipo "cards" con foto (estilo Tinder): foto arriba, nombre/apellido, dni debajo.
+
+Tomar asistencia con swipe: swipe derecha → Presente, swipe izquierda → Ausente. También poder tocar para abrir opciones avanzadas (media falta, un cuarto de falta, tardanza, retiro temprano) o abrir modal para editar observación/hora.
+
+Botón GUARDAR al final hace un bulk upsert de asistencias.
+
+Reabrir asistencia del mismo día/materia/curso/división para editar y añadir observaciones.
+
+Estados de asistencia: presente, ausente, media_falta (½), un_cuarto (¼), tarde (llegó tarde), retiro_anticipado.
+
+tarde y retiro_anticipado deben llevar hora opcional y se registran como atributos adicionales (ej: tipo: 'tarde', hora: '09:18').
+
+Importación masiva:
+
+Aceptar .xlsx, .xls, .csv.
+
+Columnas obligatorias (case-insensitive): apellido, nombre, dni, materia, profesorado, foto (ver formatos de foto abajo).
+
+Opciones para foto: foto_url (link público), foto_filename + cargar zip con imágenes con los mismos nombres, o foto_base64 en la fila (permitir columnas alternativas).
+
+Al importar: crear alumno si no existe (dni clave), crear materia/profesorado automáticamente si no existen (o marcar para revisión), almacenar foto en almacenamiento configurado (S3/local) y guardar ruta en DB.
+
+Reportes y exportación:
+
+Exportar CSV/PDF por: materia (para todo profesorado), materia en curso+división, asistencia por alumno, período personalizado.
+
+PDF imprimible con encabezado escuela y columna observaciones.
+
+Panel administrativo (desktop):
+
+Gestión CRUD de usuarios, profesorados, materias, cursos, divisiones, alumnos.
+
+Importación con preview y mapping de columnas.
+
+Dashboard con estadísticas y filtros.
+
+Auditoría:
+
+Registrar quién guardó/cambió asistencias y timestamps (audit trail).
+
+Seguridad:
+
+admin/1004 creado en migración inicial; forzar cambio de contraseña en primer login.
+
+Hash de contraseñas (bcrypt/argon2), HTTPS, CSRF, rate limit, validaciones server-side.
+
+Performance / UX:
+
+Mobile-first, SPA (React/Vue/Svelte) con mucho JS. Virtualización de listas si >200 alumnos.
+
+Interfaz táctil con swipe gestures y accesibilidad (aria labels).
+
+Offline / sincronización (opcional, recomendado):
+
+Cachear localmente última lista y permitir tomar asistencia offline y sincronizar cuando vuelva online.
+
+Esquema de base de datos (SQL sugerido, con detalles importantes)
+-- users
+CREATE TABLE users (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  username VARCHAR(100) UNIQUE NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  full_name VARCHAR(255),
+  role ENUM('superadmin','admin','preceptor') NOT NULL DEFAULT 'preceptor',
+  email VARCHAR(255),
+  force_password_change BOOLEAN DEFAULT TRUE,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  last_login TIMESTAMP NULL
+);
+
+-- profesorado (facultad/area)
+CREATE TABLE profesorado (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  nombre VARCHAR(255) NOT NULL,
+  codigo VARCHAR(50) NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- materia
+CREATE TABLE materia (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  nombre VARCHAR(255) NOT NULL,
+  profesorado_id INT NOT NULL,
+  codigo VARCHAR(50) NULL,
+  FOREIGN KEY (profesorado_id) REFERENCES profesorado(id) ON DELETE CASCADE
+);
+
+-- curso (grado + division + año lectivo)
+CREATE TABLE curso (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  grado ENUM('1ero','2do','3ero','4to') NOT NULL,
+  division VARCHAR(10) NOT NULL,
+  ano INT NOT NULL,
+  UNIQUE(grado, division, ano)
+);
+
+-- alumno
+CREATE TABLE alumno (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  apellido VARCHAR(255) NOT NULL,
+  nombre VARCHAR(255) NOT NULL,
+  dni VARCHAR(30) UNIQUE,
+  foto_url VARCHAR(500), -- ruta relativa o URL a S3/local CDN
+  creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- relacion alumno-curso (matriculación)
+CREATE TABLE curso_alumno (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  curso_id INT NOT NULL,
+  alumno_id BIGINT NOT NULL,
+  fecha_inscripcion DATE,
+  FOREIGN KEY (curso_id) REFERENCES curso(id),
+  FOREIGN KEY (alumno_id) REFERENCES alumno(id)
+);
+
+-- asistencia: un unique por (alumno, materia, curso, fecha)
+CREATE TABLE asistencia (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  alumno_id BIGINT NOT NULL,
+  materia_id INT NOT NULL,
+  curso_id INT NOT NULL,
+  fecha DATE NOT NULL,
+  estado ENUM('presente','ausente','media_falta','un_cuarto','tarde','retiro_anticipado') NOT NULL,
+  hora_evento TIME NULL, -- hora de llegada tarde o retiro si aplica
+  observacion TEXT NULL,
+  tomado_por INT NOT NULL, -- user id del preceptor que guardó
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (alumno_id) REFERENCES alumno(id),
+  FOREIGN KEY (materia_id) REFERENCES materia(id),
+  FOREIGN KEY (curso_id) REFERENCES curso(id),
+  FOREIGN KEY (tomado_por) REFERENCES users(id),
+  UNIQUE(alumno_id, materia_id, curso_id, fecha)
+);
+
+-- auditoria de cambios (history)
+CREATE TABLE asistencia_audit (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  asistencia_id BIGINT,
+  alumno_id BIGINT,
+  materia_id INT,
+  curso_id INT,
+  fecha DATE,
+  estado_old VARCHAR(50),
+  estado_new VARCHAR(50),
+  observacion_old TEXT,
+  observacion_new TEXT,
+  cambiado_por INT,
+  cambiado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+API (RESTful) — endpoints mínimos y comportamiento
+Autenticación
+
+POST /api/login
+Request: { "username", "password" }
+Response: { "token": "...", "user": {id, username, role, force_password_change} }
+
+Implementar JWT o sessions seguras.
+
+POST /api/users (solo superadmin) → crear usuarios.
+
+POST /api/users/change-password → forzar cambio.
+
+Catálogos
+
+GET /api/profesorados
+
+POST /api/profesorados
+
+GET /api/materias?profesorado_id=
+
+POST /api/materias
+
+GET /api/cursos?ano=2025
+
+POST /api/cursos
+
+Alumnos / Import
+
+GET /api/alumnos?curso_id=&search=
+
+POST /api/alumnos (individual, multipart para foto)
+
+POST /api/alumnos/import (multipart/form-data)
+
+Campos: file (excel), opcionales images_zip (zip con fotos), photo_mode ('url'|'filename'|'base64')
+
+Response: { total_rows, created, updated, skipped, errors: [...] }
+
+Asistencia
+
+GET /api/asistencias?fecha=YYYY-MM-DD&profesorado_id=&materia_id=&curso_id=
+
+Devuelve la lista de alumnos del curso con estado si existe.
+
+POST /api/asistencias/bulk
+Body:
+
+{
+  "fecha": "2025-12-03",
+  "materia_id": 12,
+  "curso_id": 45,
+  "asistencias": [
+    { "alumno_id": 1001, "estado": "presente" },
+    { "alumno_id": 1002, "estado": "ausente", "observacion":"enfermo" },
+    { "alumno_id": 1003, "estado":"tarde","hora_evento":"09:12" }
+  ],
+  "tomado_por": 7
+}
+
+
+Backend realiza upsert (insert o update) y guarda auditoría.
+
+PATCH /api/asistencias/:id → editar estado/observacion/hora (registra auditoría).
+
+Reportes / Export
+
+GET /api/reportes/materia?profesorado_id=&materia_id=&desde=&hasta=&format=csv|pdf
+
+GET /api/reportes/curso?curso_id=&materia_id=&desde=&hasta=&format=csv|pdf
+
+GET /api/reportes/alumno/:alumno_id?desde=&hasta=&format=csv|pdf
+
+Importación Excel — especificaciones detalladas
+
+Formatos aceptados: .xlsx, .xls, .csv
+Columnas reconocidas (case-insensitive):
+
+apellido (obligatorio)
+
+nombre (obligatorio)
+
+dni (obligatorio, clave)
+
+materia (obligatorio)
+
+profesorado (obligatorio)
+
+foto (opcional) — puede ser:
+
+foto_url (URL público a imagen)
+
+foto_filename (nombre de archivo que viene dentro de images_zip)
+
+foto_base64 (cadena base64 opcional)
+
+Opcional: curso, division, ano
+
+Reglas:
+
+Si dni ya existe: actualizar datos (apellido/nombre/foto) y crear vinculos materia/profesorado si aplican.
+
+Si materia/profesorado no existe: crear automáticamente y loggear la creación.
+
+Si foto_filename se entrega sin images_zip: marcar error para esa fila.
+
+Validaciones: dni con caracteres permitidos; nombre/apellido no vacíos.
+
+Resultado del endpoint: JSON con resumen (filas procesadas, creadas, actualizadas, errores con número de fila y mensaje).
+
+Sugerencia UX:
+
+Interfaz de importación con preview de primeras 10 filas, mapeo manual de columnas (drag/drop), opción de asignar foto al archivo zip, botón IMPORTAR con confirmación y log.
+
+Interfaz y UX (detalles precisos)
+Requisitos visuales
+
+Diseño moderno, tipografía Inter/Roboto, Paleta neutra + acento verde (presente) y rojo (ausente).
+
+Desktop: panel administrativo con left-nav, contenido central con cards y tablas.
+
+Mobile: vista principal para preceptor tipo "cards" (Tinder-like) donde cada card representa 1 alumno.
+
+Card de alumno (toma de asistencia)
+
+Estructura visual (card):
+
+Imagen (círculo/oval) grande arriba (suficiente para swipe).
+
+Texto grande: Apellido, Nombre (centrado).
+
+Texto pequeño debajo: DNI: 12345678.
+
+Badge de estado (si ya marcado) en esquina.
+
+Interacción:
+
+Swipe derecha → marca presente (animación slide + tick verde).
+
+Swipe izquierda → marca ausente (animación slide + X rojo).
+
+Tap en card → abre modal con opciones:
+
+Seleccionar manual: presente / ausente / media falta / un cuarto / tarde (con hora) / retiro (con hora).
+
+Campo observación (max 500 chars).
+
+Botón Guardar (actualiza local UI, no hace persist hasta GUARDAR general).
+
+Botones alternativos: para accesibilidad mostrar botones grandes debajo (Presente / Ausente / Opciones).
+
+Footer del flujo:
+
+Botón flotante GUARDAR (si no hay cambios deshabilitado).
+
+Indicador de progreso Alumno X de Y marcado.
+
+Toasts/alerts de confirmación/error.
+
+Accesibilidad y gestos
+
+Swipe implementado con librería estable (ej: react-swipeable, hammer.js, react-spring para animaciones).
+
+No depender solo de gestos: siempre proveer botones para marcar.
+
+ARIA labels y contraste correcto.
+
+Lógica de negocio y reglas de validación
+
+Unique constraint: un solo registro de asistencia por (alumno, materia, curso, fecha); posteriores actualizaciones sobrescriben (upsert).
+
+Estados mixtos: media_falta y un_cuarto afectan cálculos de inasistencia en estadísticas (definir fórmula en documentación: ex. media_falta = 0.5 ausente, un_cuarto = 0.25 ausente).
+
+Observaciones: siempre exportables y visibles en PDF/CSV.
+
+Edición: solo usuarios con rol preceptor o superior pueden editar; registrar cambiado_por y cambiado_en.
+
+Import: si existen discrepancias (fila con dni vacío, foto no encontrada), registrar en errors y no abortar todo.
+
+Reportes y cálculos (cómo debe calcularse)
+
+Para un periodo desde → hasta, para una materia:
+
+total_clases = número de días con registro (o configurable por clases programadas).
+
+Para cada alumno:
+
+presentes = count(presente)
+
+ausencias_equivalentes = count(ausente) + 0.5 * count(media_falta) + 0.25 * count(un_cuarto)
+
+% asistencia = 100 * (total_clases - ausencias_equivalentes) / total_clases
+
+Export CSV columnas obligatorias: fecha, apellido, nombre, dni, profesorado, materia, curso, division, estado, hora_evento, observacion, tomado_por
+
+PDF: incluir encabezado, filtros aplicados, y columna observaciones.
+
+UI / Estilos y librerías sugeridas
+
+Frontend: React + Vite/Next.js (SPA), o Vue/Quasar. Use TailwindCSS para estilos. Animaciones con Framer Motion o react-spring.
+
+Swipe: react-swipeable / react-tinder-card.
+
+Charts: recharts o chart.js.
+
+Backend: Node.js + Express + TypeScript OR Laravel (PHP) OR Django + DRF. Documentar razón de elección.
+
+DB: PostgreSQL o MySQL (InnoDB).
+
+Almacenamiento de fotos: S3-compatible (recomendado) o filesystem con CDN delante.
+
+Auth: JWT + refresh tokens o sessions con cookies seguras (HttpOnly).
+
+File processing: multer (Node) o equivalente en framework.
+
+Seguridad y despliegue
+
+Forzar HTTPS, HSTS, CSP.
+
+Password hashing: bcrypt/argon2.
+
+Rate limiting en endpoints sensibles (login, import).
+
+Validación y sanitización server-side de todos inputs.
+
+Environment variables para secrets (JWT secret, S3 keys).
+
+Contenerizar con Docker + docker-compose; pipeline CI/CD (GitHub Actions) con tests y migraciones.
+
+Backups diarios y prueba de restauración.
+
+Pruebas y criterios de aceptación (QA)
+
+Casos mínimos E2E:
+
+Importar Excel con 50 alumnos (con fotos en zip): todos los alumnos creados con foto_url y materias asociadas → PASA.
+
+Tomar asistencia (preceptor) con swipe en móvil: marcar 30 alumnos, guardar → registros aparecen en DB y en reporte CSV → PASA.
+
+Editar asistencia: abrir asistencia del día, editar 3 alumnos a media_falta y añadir observación → se reflejan en reporte y audit log → PASA.
+
+Exportar reporte: generar PDF/CSV por materia → columnas y observaciones presentes → PASA.
+
+Seguridad: superadmin admin/1004 forzado a cambio de contraseña en primer login → PASA.
+
+Unit tests y integración:
+
+Tests unitarios para endpoints auth, import, bulk-assist.
+
+Tests de integración: import → asignación curso → bulk save → export.
+
+Ejemplos de payloads y respuestas
+
+Bulk save (POST /api/asistencias/bulk)
+
+{
+  "fecha": "2025-12-03",
+  "materia_id": 12,
+  "curso_id": 45,
+  "asistencias": [
+    { "alumno_id": 1001, "estado": "presente" },
+    { "alumno_id": 1002, "estado": "ausente", "observacion": "Fiebre" },
+    { "alumno_id": 1003, "estado": "tarde", "hora_evento": "09:18" },
+    { "alumno_id": 1004, "estado": "media_falta", "observacion": "Salida temprana" }
+  ],
+  "tomado_por": 7
+}
+
+
+Import result
+
+{
+  "total_rows": 120,
+  "created": 110,
+  "updated": 8,
+  "skipped": 2,
+  "errors": [
+    {"row": 5, "message": "dni vacío"},
+    {"row": 32, "message": "foto_filename 'img_32.jpg' no encontrado en zip"}
+  ]
+}
+
+Consideraciones técnicas y decisiones que debes dejar por escrito
+
+Formato de foto en import: preferir foto_url (más simple) o images_zip acompañando el excel; documentar en README cómo nombrar archivos para coincidencia con foto_filename.
+
+Cálculo de ausencias: definir con claridad si tarde cuenta como presencia parcial o no (por defecto: tarde = presente con flag hora_evento; media_falta y un_cuarto afectan cálculo).
+
+Consistencia horaria: almacenar fechas y horas en UTC y presentar en zona local (Argentine Time) en UI.
+
+Manejo de conflictos: cuando dos preceptores intentan guardar la misma asistencia, hacer last-write-wins y registrar conflicto en audit log.
+
+Roadmap / Sprints sugeridos (mínimo entregable rápido)
+
+Sprint 1 (1–2 semanas): modelos DB + migraciones; auth + CRUD profesorados/materias/cursos; crear superadmin default; UI login + admin básico.
+
+Sprint 2 (1–2 semanas): importación Excel con fotos (preview y mapping); crear alumnos.
+
+Sprint 3 (1–2 semanas): interfaz mobile para toma de asistencia (cards + swipe) + bulk save.
+
+Sprint 4 (1–2 semanas): edición/observaciones, reportes export CSV/PDF, dashboard estadísticas.
+
+Sprint 5: tests, seguridad, despliegue Docker, documentación.
+
+Entregables esperados
+
+Repositorio Git con código claro y commits.
+
+Scripts/migrations para DB.
+
+Documentación (README) con cómo correr en local y cómo usar import.
+
+Documentación API (OpenAPI/Swagger).
+
+Manual de usuario (preceptor/admin) en PDF.
+
+Tests automáticos y pipeline CI.
+
+Nota final (instrucción que debe seguir quien reciba este prompt)
+
+Crear migración que inserte superusuario admin con password 1004 y flag force_password_change=true. Documentar esto y forzar reset en primer login. En producción no usar esta credencial sin cambiarla inmediatamente.
+
+En la especificación de import, incluir ejemplos de archivos y un ZIP ejemplo.
+
+Entregar un mockup de pantalla (desktop admin + mobile swipe) antes de codificar producción.
+
+Entregar OpenAPI mínimo para los endpoints clave y scripts de tests E2E (Cypress/Playwright).
